@@ -17,6 +17,13 @@ A Vulkan driver is needed at run time.
 MP3, FLAC, Ogg Vorbis, AAC and ALAC (M4A), WAV, AIFF, CAF, MKA. Not supported: Opus,
 Musepack, WavPack, APE, DSD, CUE sheets, network streams.
 
+## Layout
+
+View > Layout has five starting points, from playlist-only to three columns; each panel, the
+tabs and the status bar can also be toggled. Right-click the column header to choose columns.
+View also has four palettes and a roomier row height. On narrow windows the right column folds
+into the left one.
+
 ## Title formatting
 
 Used for columns, groups and the now-playing line (Preferences > Display).

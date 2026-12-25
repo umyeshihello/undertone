@@ -4,6 +4,8 @@ use crate::app::*;
 use crate::app::Menu;
 use crate::library::VIEWS;
 use crate::playlist::Order;
+use crate::state::{COLUMNS, LAYOUTS, Layout};
+use crate::theme::PALETTES;
 use crate::titlefmt::{Env, Format};
 use crate::track::{GainMode, Track, fmt_size, fmt_time};
 use crate::widgets::{Icon, icon};
@@ -12,8 +14,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-const ROW: f32 = 24.0;
 pub const MENUS: [&str; 6] = ["File", "Edit", "View", "Playback", "Library", "Help"];
+
+/// Columns are never squeezed below this, so numbers and lengths stay whole.
+const KEEP: f32 = 72.0;
 
 /// Payloads for drag and drop.
 struct DragRows(usize);
@@ -79,11 +83,16 @@ impl Player {
             }))
     }
 
+    pub fn row_height(&self) -> f32 {
+        if self.settings.roomy { 25.0 } else { 20.0 }
+    }
+
     fn icon_button(&self, id: &'static str, kind: Icon, on: bool, cmd: Cmd, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.theme();
         div()
             .id(id)
-            .size(px(30.))
+            .size(px(if self.settings.layout.deck { 30. } else { 24. }))
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
@@ -91,7 +100,7 @@ impl Player {
             .cursor_pointer()
             .when(on, |d| d.bg(t.accent))
             .hover(|s| if on { s } else { s.bg(t.raised) })
-            .child(icon(kind, if on { t.on_accent } else { t.text }, 15.))
+            .child(icon(kind, if on { t.on_accent } else { t.text }, if self.settings.layout.deck { 15. } else { 13. }))
             .on_click(cx.listener(move |this, _, window, cx| this.run(cmd.clone(), window, cx)))
     }
 
@@ -174,12 +183,26 @@ impl Player {
                 when("Reverse rows", "", Cmd::Reverse, any),
             ],
             2 => {
-                let mut rows = vec![Heading("Library tree")];
-                rows.extend(VIEWS.iter().enumerate().map(|(i, (name, _))| check(name, "", Cmd::View(i), self.settings.view == i)));
+                let l = self.settings.layout;
+                let mut rows = vec![Heading("Layout")];
+                rows.extend(LAYOUTS.iter().map(|(name, p)| check(name, "", Cmd::Layout(*p), l == *p)));
+                rows.extend([
+                    Line,
+                    Heading("Panels"),
+                    check("Library", "", Cmd::Layout(Layout { tree: !l.tree, ..l }), l.tree),
+                    check("Cover", "", Cmd::Layout(Layout { art: !l.art, ..l }), l.art),
+                    check("Track details", "", Cmd::Layout(Layout { details: !l.details, ..l }), l.details),
+                    check("Cover and details on the right", "", Cmd::Layout(Layout { right: !l.right, ..l }), l.right),
+                    check("Playlist tabs", "", Cmd::Layout(Layout { tabs: !l.tabs, ..l }), l.tabs),
+                    check("Status bar", "", Cmd::Layout(Layout { status: !l.status, ..l }), l.status),
+                    Line,
+                    Heading("Colours"),
+                ]);
+                rows.extend(PALETTES.iter().enumerate().map(|(i, name)| check(name, "", Cmd::Palette(i), self.settings.palette == i)));
                 rows.extend([
                     Line,
                     when("Show playing track", "G", Cmd::ShowPlaying, playing),
-                    check("Light theme", "", Cmd::Theme, self.settings.light),
+                    check("Roomy rows", "", Cmd::Roomy, self.settings.roomy),
                 ]);
                 rows
             }
@@ -213,7 +236,12 @@ impl Player {
                 item("Rescan", "", Cmd::Rescan),
                 Line,
                 item("Search", "Ctrl+F", Cmd::Search),
-            ],
+                Line,
+                Heading("Arrange tree by"),
+            ]
+            .into_iter()
+            .chain(VIEWS.iter().enumerate().map(|(i, (name, _))| check(name, "", Cmd::View(i), self.settings.view == i)))
+            .collect(),
             _ => vec![item("About and shortcuts", "", Cmd::About)],
         };
         self.menu = Some(Menu { at: self.below(Area::Menu(i)), bar: Some(i), rows });
@@ -290,7 +318,10 @@ impl Player {
         deferred(
             anchored().position(menu.at).snap_to_window_with_margin(px(6.)).child(
                 div()
+                    .id("menu")
                     .occlude()
+                    .max_h(px(self.height - 12.0))
+                    .overflow_y_scroll()
                     .min_w(px(230.))
                     .p(px(4.))
                     .bg(t.raised)
@@ -308,10 +339,145 @@ impl Player {
         .with_priority(2)
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn splitter(&self, id: &'static str, drag: Drag, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.theme();
-        let width = self.settings.sidebar;
-        let view = VIEWS.get(self.settings.view).unwrap_or(&VIEWS[0]).0;
+        div()
+            .id(id)
+            .w(px(5.))
+            .h_full()
+            .flex_none()
+            .bg(t.panel)
+            .border_x_1()
+            .border_color(t.line)
+            .relative()
+            // The grab area is wider than the line, and painted late so it wins over its neighbours.
+            .child(deferred(
+                div()
+                    .id("grab")
+                    .absolute()
+                    .top_0()
+                    .left(px(-3.))
+                    .w(px(9.))
+                    .h_full()
+                    .occlude()
+                    .cursor_col_resize()
+                    .hover(|s| s.bg(t.select))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| this.drag = Some(drag))),
+            ))
+    }
+
+    /// The chosen layout, with the right column folded into the left one on narrow windows.
+    fn layout(&self) -> Layout {
+        let l = self.settings.layout;
+        Layout { right: l.right && self.width >= 900.0, ..l }
+    }
+
+    fn column_width(&self, width: f32) -> f32 {
+        let keep = width.min(KEEP);
+        keep + (width - keep) * self.column_scale
+    }
+
+    /// Side columns give way first when the window is narrow.
+    fn side_width(&self, wanted: f32) -> f32 {
+        let columns = if self.layout().right { 0.26 } else { 0.36 };
+        wanted.min(self.width * columns)
+    }
+
+    fn cover(&self, width: f32) -> impl IntoElement + use<> {
+        let t = self.theme();
+        div()
+            .w_full()
+            .h(px(width.min(300.0).min(self.height * 0.3)))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(t.bg)
+            .text_size(px(12.))
+            .text_color(t.dim)
+            .map(|d| match &self.art {
+                Some(art) => d.child(img(art.clone()).size_full().object_fit(ObjectFit::Contain)),
+                None => d.child("No cover"),
+            })
+    }
+
+    /// Fields of the playing track, or of the one under the cursor when stopped.
+    fn details(&self) -> impl IntoElement + use<> {
+        let t = self.theme();
+        let list = self.list();
+        let track = self.playing.as_ref().map(|p| &p.track).or_else(|| list.items.get(list.cursor).map(|i| &i.track));
+        let sections: [(&str, &[(&str, &str)]); 2] = [
+            ("Tags", &[
+                ("Title", "%title%"),
+                ("Artist", "[%artist%]"),
+                ("Album", "[%album%]"),
+                ("Album artist", "[$meta(album artist)]"),
+                ("Date", "[%date%]"),
+                ("Genre", "[%genre%]"),
+                ("Track", "[%track number%][ / %totaltracks%]"),
+                ("Disc", "[%discnumber%][ / %totaldiscs%]"),
+                ("Composer", "[%composer%]"),
+                ("Comment", "[%comment%]"),
+            ]),
+            ("File", &[
+                ("Length", "[%length%]"),
+                ("Codec", "%codec%"),
+                ("Bitrate", "[%bitrate% kbps]"),
+                ("Sample rate", "[%samplerate% Hz]"),
+                ("Bits", "[%bitspersample%]"),
+                ("Channels", "[%channels%]"),
+                ("Track gain", "[%replaygain_track_gain%]"),
+                ("Album gain", "[%replaygain_album_gain%]"),
+                ("File name", "%filename_ext%"),
+                ("Folder", "%directoryname%"),
+            ]),
+        ];
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (heading, fields) in track.map(|_| sections).into_iter().flatten() {
+            rows.push(div().px_2().pt_1().text_color(t.accent).child(heading).into_any_element());
+            for (name, pattern) in fields {
+                let value = track.map(|k| Format::new(pattern).eval(k, &Env::default())).unwrap_or_default();
+                if !value.is_empty() {
+                    let row = div()
+                        .px_2()
+                        .flex()
+                        .gap_2()
+                        .child(div().w(px(76.)).flex_none().text_color(t.dim).child(*name))
+                        .child(div().flex_1().min_w_0().truncate().child(value));
+                    rows.push(row.into_any_element());
+                }
+            }
+        }
+        if rows.is_empty() {
+            rows.push(div().p_2().text_color(t.dim).child("No track selected").into_any_element());
+        }
+        div()
+            .id("details")
+            .flex_1()
+            .min_h(px(60.))
+            .overflow_y_scroll()
+            .bg(t.bg)
+            .text_size(px(12.))
+            .children(rows)
+    }
+
+    /// Cover and details, stacked; they sit under the tree or in the right column.
+    fn info(&self, width: f32) -> Vec<AnyElement> {
+        let l = self.layout();
+        let mut out = Vec::new();
+        if l.details {
+            out.push(self.details().into_any_element());
+        }
+        if l.art {
+            out.push(self.cover(width).into_any_element());
+        }
+        out
+    }
+
+    fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = self.theme();
+        let l = self.layout();
+        let info = if l.right { Vec::new() } else { self.info(width) };
         div()
             .w(px(width))
             .flex_none()
@@ -319,7 +485,31 @@ impl Player {
             .flex()
             .flex_col()
             .bg(t.panel)
-            .child(div().p_2().child(self.search.clone()))
+            .when(l.tree, |d| d.child(self.tree_panel(cx)))
+            .when(!l.tree && !l.details, |d| d.child(div().flex_1()))
+            .when(!info.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_h_0()
+                        .border_t_1()
+                        .border_color(t.line)
+                        .map(|d| if l.details { d.flex_1() } else { d.flex_none() })
+                        .children(info),
+                )
+            })
+    }
+
+    fn tree_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = self.theme();
+        let view = VIEWS.get(self.settings.view).unwrap_or(&VIEWS[0]).0;
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(div().p_1().child(self.search.clone()))
             .child(
                 div()
                     .id("view")
@@ -360,27 +550,9 @@ impl Player {
                 uniform_list("tree", self.rows.len(), cx.processor(Self::tree_rows))
                     .track_scroll(&self.tree_scroll)
                     .flex_1()
+                    .bg(t.bg)
                     .into_any_element()
             })
-            .child(
-                div().flex_none().p_2().border_t_1().border_color(t.line).child(
-                    div()
-                        .w_full()
-                        .h(px((width - 16.0).min(260.0)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .overflow_hidden()
-                        .bg(t.bg)
-                        .text_size(px(12.))
-                        .text_color(t.dim)
-                        .map(|d| match &self.art {
-                            Some(art) => d.child(img(art.clone()).size_full().object_fit(ObjectFit::Contain)),
-                            None => d.child("No cover"),
-                        }),
-                ),
-            )
     }
 
     fn empty_library(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -451,7 +623,7 @@ impl Player {
                 let n = row.tracks.len();
                 div()
                     .id(i)
-                    .h(px(22.))
+                    .h(px(self.row_height() - 1.0))
                     .w_full()
                     .pl(px(8.0 + row.depth as f32 * 14.0))
                     .pr_2()
@@ -617,7 +789,8 @@ impl Player {
 
     fn column_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.theme();
-        let flex_at = self.settings.columns.iter().position(|c| c.width == 0.0).unwrap_or(usize::MAX);
+        let columns = self.shown_columns();
+        let flex_at = columns.iter().position(|c| c.width == 0.0).unwrap_or(usize::MAX);
         div()
             .h(px(24.))
             .flex_none()
@@ -627,8 +800,22 @@ impl Player {
             .border_color(t.line)
             .text_size(px(11.5))
             .text_color(t.dim)
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                let mut rows = vec![MenuRow::Heading("Columns")];
+                rows.extend(COLUMNS.iter().map(|c| MenuRow::Item {
+                    label: c.0.into(),
+                    keys: "",
+                    cmd: Cmd::Column(c.0),
+                    on: this.settings.columns.iter().any(|x| x.title == c.0),
+                    enabled: true,
+                }));
+                rows.push(MenuRow::Line);
+                rows.push(MenuRow::Item { label: "Custom columns…".into(), keys: "", cmd: Cmd::Preferences, on: false, enabled: true });
+                this.menu = Some(Menu { at: e.position, bar: None, rows });
+                cx.notify();
+            }))
             .child(div().w(px(30.)).flex_none())
-            .children(self.settings.columns.iter().enumerate().map(|(i, c)| {
+            .children(columns.iter().enumerate().map(|(i, c)| {
                 let arrow = self.sort.filter(|(s, _)| *s == i).map(|(_, down)| if down { " ↓" } else { " ↑" });
                 // The grip sits on the side facing the stretching column, so it follows the mouse.
                 let after = i > flex_at;
@@ -641,7 +828,7 @@ impl Player {
                     .flex()
                     .items_center()
                     .when(c.right, |d| d.justify_end())
-                    .map(|d| if width == 0.0 { d.flex_1().min_w_0() } else { d.w(px(width)).flex_none() })
+                    .map(|d| if width == 0.0 { d.flex_1().min_w_0() } else { d.w(px(self.column_width(width))).flex_none() })
                     .cursor_pointer()
                     .hover(|s| s.text_color(t.text))
                     .child(div().truncate().child(format!("{}{}", c.title, arrow.unwrap_or(""))))
@@ -681,7 +868,8 @@ impl Player {
     fn list_rows(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.theme();
         let list = self.list();
-        let formats: Vec<Format> = self.settings.columns.iter().map(|c| Format::new(&c.pattern)).collect();
+        let columns = self.shown_columns();
+        let formats: Vec<Format> = columns.iter().map(|c| Format::new(&c.pattern)).collect();
         let playing = self.playing.as_ref().map(|p| p.uid);
         let focused = self.pane == Pane::List;
         range
@@ -690,7 +878,7 @@ impl Player {
                     let (first, n) = (*first, *n);
                     div()
                         .id(("group", r))
-                        .h(px(ROW))
+                        .h(px(self.row_height()))
                         .w_full()
                         .px_3()
                         .flex()
@@ -722,7 +910,7 @@ impl Player {
                     let label: SharedString = count(if selected { list.selected.len() } else { 1 }, "track").into();
                     div()
                         .id(("track", r))
-                        .h(px(ROW))
+                        .h(px(self.row_height()))
                         .w_full()
                         .flex()
                         .items_center()
@@ -749,12 +937,12 @@ impl Player {
                                     }
                                 }),
                         )
-                        .children(self.settings.columns.iter().zip(&formats).map(|(c, f)| {
+                        .children(columns.iter().zip(&formats).map(|(c, f)| {
                             let main = c.width == 0.0;
                             div()
                                 .px_2()
                                 .when(c.right, |d| d.text_right())
-                                .map(|d| if main { d.flex_1().min_w_0() } else { d.w(px(c.width)).flex_none().text_color(t.dim) })
+                                .map(|d| if main { d.flex_1().min_w_0() } else { d.w(px(self.column_width(c.width))).flex_none().text_color(t.dim) })
                                 .when(now, |d| d.text_color(t.accent))
                                 .truncate()
                                 .child(f.eval(&item.track, &Env::default()).replace(['\n', '\t'], " "))
@@ -828,7 +1016,7 @@ impl Player {
             .flex()
             .flex_col()
             .bg(t.bg)
-            .child(self.tabs(cx))
+            .when(self.settings.layout.tabs, |d| d.child(self.tabs(cx)))
             .child(self.column_header(cx))
             .child(
                 div()
@@ -872,25 +1060,130 @@ impl Player {
             )
     }
 
+    fn elapsed(&self) -> (f64, f64) {
+        match &self.playing {
+            Some(p) => (self.seek_preview.unwrap_or_else(|| self.engine.position()), p.track.duration),
+            None => (0.0, 0.0),
+        }
+    }
+
+    fn seek_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (at, duration) = self.elapsed();
+        let progress = if duration > 0.0 { (at / duration) as f32 } else { 0.0 };
+        self.slider(Area::Seek, progress, relative(1.).into(), cx)
+    }
+
+    fn spectrum_bars(&self) -> Canvas<()> {
+        let t = self.theme();
+        let bars = self.spectrum.clone();
+        canvas(|_, _, _| (), move |b, _, window, _| {
+            let step = b.size.width / BARS as f32;
+            for (i, v) in bars.iter().enumerate() {
+                let h = (b.size.height * *v).max(px(1.));
+                let x = b.left() + step * i as f32;
+                let bar = Bounds::new(point(x, b.bottom() - h), size(step * 0.68, h));
+                let c = if *v > 0.004 { t.accent.opacity(0.35 + 0.65 * v) } else { t.line };
+                window.paint_quad(fill(bar, c));
+            }
+        })
+    }
+
+    fn volume_label(&self) -> String {
+        if self.muted {
+            "Muted".into()
+        } else if self.settings.volume_db <= -60.0 {
+            "Silent".into()
+        } else {
+            format!("{:.1} dB", self.settings.volume_db)
+        }
+    }
+
+    fn transport(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let running = self.playing.is_some() && !self.paused;
+        let deck = self.settings.layout.deck;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .when(deck, |d| d.gap_1())
+            .child(self.icon_button("stop", Icon::Stop, false, Cmd::Stop, cx))
+            .child(self.icon_button("play", if running { Icon::Pause } else { Icon::Play }, deck, Cmd::PlayPause, cx))
+            .child(self.icon_button("prev", Icon::Prev, false, Cmd::Prev, cx))
+            .child(self.icon_button("next", Icon::Next, false, Cmd::Next, cx))
+            .child(self.icon_button("random", Icon::Dice, false, Cmd::Random, cx))
+    }
+
+    fn order_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = self.theme();
+        div()
+            .id("order")
+            .relative()
+            .ml_2()
+            .px_2()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.raised))
+            .child(track_area(self, Area::Order))
+            .child(self.settings.order.label())
+            .child(icon(Icon::Open, t.dim, 9.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let rows = Order::ALL
+                    .iter()
+                    .map(|o| MenuRow::Item {
+                        label: o.label().into(),
+                        keys: "",
+                        cmd: Cmd::SetOrder(*o),
+                        on: this.settings.order == *o,
+                        enabled: true,
+                    })
+                    .collect();
+                this.menu = Some(Menu { at: this.below(Area::Order), bar: None, rows });
+                cx.notify();
+            }))
+    }
+
+    /// One row holding every control, for the dense layouts.
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = self.theme();
+        div()
+            .h(px(30.))
+            .flex_none()
+            .px_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .bg(t.panel)
+            .border_b_1()
+            .border_color(t.line)
+            .child(self.transport(cx))
+            .child(div().w(px(1.)).h(px(18.)).flex_none().bg(t.line))
+            .child(self.order_button(cx))
+            .child(div().w(px(1.)).h(px(18.)).flex_none().bg(t.line))
+            .child(self.icon_button("mute", if self.muted { Icon::Muted } else { Icon::Speaker }, false, Cmd::Mute, cx))
+            .child(div().flex_none().px_1().child(self.slider(Area::Volume, slider_from_volume(self.settings.volume_db), px(84.).into(), cx)))
+            .child(div().w(px(1.)).h(px(18.)).flex_none().bg(t.line))
+            .child(div().flex_1().min_w_0().px_2().child(self.seek_bar(cx)))
+            .when(self.width > 900.0, |d| d.child(self.spectrum_bars().w(px(150.)).h(px(22.)).flex_none()))
+    }
+
     /// The deck: what is playing, its spectrum, position and the transport.
     fn deck(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.theme();
-        let duration = self.playing.as_ref().map_or(0.0, |p| p.track.duration);
-        let at = self.seek_preview.unwrap_or_else(|| if self.playing.is_some() { self.engine.position() } else { 0.0 });
+        let (at, duration) = self.elapsed();
         let title = match &self.playing {
             Some(p) => Format::new(&self.settings.now_playing).eval(&p.track, &Env::default()),
             None => "Stopped".into(),
         };
-        let running = self.playing.is_some() && !self.paused;
-        let bars = self.spectrum.clone();
-        let progress = if duration > 0.0 { (at / duration) as f32 } else { 0.0 };
         div()
             .flex_none()
             .flex()
             .flex_col()
             .px_3()
-            .pt_2()
-            .pb_2()
+            .py_2()
             .gap_1()
             .bg(t.panel)
             .border_t_1()
@@ -910,21 +1203,7 @@ impl Player {
                             .truncate()
                             .child(title),
                     )
-                    .child(
-                        canvas(|_, _, _| (), move |b, _, window, _| {
-                            let step = b.size.width / BARS as f32;
-                            for (i, v) in bars.iter().enumerate() {
-                                let h = (b.size.height * *v).max(px(1.));
-                                let x = b.left() + step * i as f32;
-                                let bar = Bounds::new(point(x, b.bottom() - h), size(step * 0.68, h));
-                                let c = if *v > 0.004 { t.accent.opacity(0.35 + 0.65 * v) } else { t.line };
-                                window.paint_quad(fill(bar, c));
-                            }
-                        })
-                        .w(px(320.))
-                        .h(px(40.))
-                        .flex_none(),
-                    ),
+                    .child(self.spectrum_bars().w(px((self.width * 0.28).min(320.0))).h(px(40.)).flex_none()),
             )
             .child(
                 div()
@@ -933,7 +1212,7 @@ impl Player {
                     .gap_3()
                     .text_size(px(12.))
                     .child(div().w(px(52.)).text_right().child(fmt_time(at)))
-                    .child(self.slider(Area::Seek, progress, relative(1.).into(), cx))
+                    .child(self.seek_bar(cx))
                     .child(div().w(px(52.)).text_color(t.dim).child(fmt_time(duration))),
             )
             .child(
@@ -941,57 +1220,12 @@ impl Player {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(self.icon_button("prev", Icon::Prev, false, Cmd::Prev, cx))
-                    .child(self.icon_button("play", if running { Icon::Pause } else { Icon::Play }, true, Cmd::PlayPause, cx))
-                    .child(self.icon_button("next", Icon::Next, false, Cmd::Next, cx))
-                    .child(self.icon_button("stop", Icon::Stop, false, Cmd::Stop, cx))
-                    .child(self.icon_button("random", Icon::Dice, false, Cmd::Random, cx))
-                    .child(
-                        div()
-                            .id("order")
-                            .relative()
-                            .ml_2()
-                            .px_2()
-                            .h(px(26.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.raised))
-                            .child(track_area(self, Area::Order))
-                            .child(self.settings.order.label())
-                            .child(icon(Icon::Open, t.dim, 9.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let rows = Order::ALL
-                                    .iter()
-                                    .map(|o| MenuRow::Item {
-                                        label: o.label().into(),
-                                        keys: "",
-                                        cmd: Cmd::SetOrder(*o),
-                                        on: this.settings.order == *o,
-                                        enabled: true,
-                                    })
-                                    .collect();
-                                this.menu = Some(Menu { at: this.below(Area::Order), bar: None, rows });
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.stop_after, |d| {
-                        d.child(div().ml_2().text_color(t.warm).text_size(px(12.)).child("Stops after this track"))
-                    })
+                    .child(self.transport(cx))
+                    .child(self.order_button(cx))
                     .child(div().flex_1())
                     .child(self.icon_button("mute", if self.muted { Icon::Muted } else { Icon::Speaker }, false, Cmd::Mute, cx))
                     .child(self.slider(Area::Volume, slider_from_volume(self.settings.volume_db), px(120.).into(), cx))
-                    .child(div().w(px(62.)).text_right().text_size(px(12.)).text_color(t.dim).child(
-                        if self.muted {
-                            "Muted".into()
-                        } else if self.settings.volume_db <= -60.0 {
-                            "Silent".into()
-                        } else {
-                            format!("{:.1} dB", self.settings.volume_db)
-                        },
-                    )),
+                    .child(div().w(px(62.)).text_right().text_size(px(12.)).text_color(t.dim).child(self.volume_label())),
             )
     }
 
@@ -1004,8 +1238,14 @@ impl Player {
             format!("{label}: {}", count(n.load(Relaxed) as usize, "file"))
         } else if let Some(p) = &self.playing {
             let k = &p.track;
-            Format::new("%codec%[ · %bitrate% kbps][ · %samplerate% Hz][ · %bitspersample% bit][ · %channels%]")
-                .eval(k, &Env::default())
+            let format = "%codec%[ | %bitrate% kbps][ | %samplerate% Hz][ | %bitspersample% bit][ | %channels%]";
+            let (at, duration) = self.elapsed();
+            let mut text = Format::new(format).eval(k, &Env::default());
+            text += &format!(" | {} / {}", fmt_time(at), fmt_time(duration));
+            if self.paused {
+                text += " | paused";
+            }
+            text
         } else {
             self.output.clone()
         };
@@ -1017,9 +1257,9 @@ impl Player {
             format!("{} · {}", count(list.items.len(), "track"), fmt_time(list.duration()))
         };
         div()
-            .h(px(24.))
+            .h(px(22.))
             .flex_none()
-            .px_3()
+            .px_2()
             .flex()
             .items_center()
             .gap_4()
@@ -1029,7 +1269,10 @@ impl Player {
             .text_size(px(11.5))
             .text_color(t.dim)
             .child(div().flex_1().min_w_0().truncate().child(left))
+            .when(self.stop_after, |d| d.child(div().flex_none().text_color(t.warm).child("Stops after this track")))
+            .when(!self.queue.is_empty(), |d| d.child(div().flex_none().child(format!("{} queued", self.queue.len()))))
             .child(div().flex_none().child(right))
+            .child(div().flex_none().w(px(54.)).text_right().child(self.volume_label()))
     }
 }
 
@@ -1042,6 +1285,20 @@ impl Focusable for Player {
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
+        self.width = f32::from(window.viewport_size().width);
+        self.height = f32::from(window.viewport_size().height);
+        let l = self.layout();
+        let left = l.tree || (!l.right && (l.art || l.details));
+        let left_width = if left { self.side_width(self.settings.sidebar) } else { 0.0 };
+        let right = l.right && (l.art || l.details);
+        let right_width = if right { self.side_width(self.settings.sidebar_right) } else { 0.0 };
+        // Squeeze fixed columns when they would leave the stretching one unreadable.
+        let columns = self.shown_columns();
+        let widths = columns.iter().map(|c| c.width);
+        let kept: f32 = widths.clone().map(|w| w.min(KEEP)).sum();
+        let extra = widths.sum::<f32>() - kept;
+        let room = self.width - left_width - right_width - 40.0 - 150.0 - kept;
+        self.column_scale = (room / extra.max(1.0)).clamp(0.05, 1.0);
         let menu = self.menu.as_ref().map(|m| self.menu_popup(m, cx).into_any_element());
         let dialog = self.render_dialog(window, cx);
         div()
@@ -1065,29 +1322,31 @@ impl Render for Player {
             .text_size(px(13.))
             .line_height(px(18.))
             .child(self.menu_bar(cx))
+            .when(!l.deck, |d| d.child(self.toolbar(cx)))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.sidebar(cx))
-                    .child(
-                        div()
-                            .id("splitter")
-                            .w(px(5.))
-                            .h_full()
-                            .flex_none()
-                            .bg(t.panel)
-                            .border_r_1()
-                            .border_color(t.line)
-                            .cursor_col_resize()
-                            .hover(|s| s.bg(t.select))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = Some(Drag::Sidebar))),
-                    )
-                    .child(self.playlist(cx)),
+                    .when(left, |d| {
+                        d.child(self.sidebar(left_width, cx)).child(self.splitter("split-left", Drag::Sidebar, cx))
+                    })
+                    .child(self.playlist(cx))
+                    .when(right, |d| {
+                        d.child(self.splitter("split-right", Drag::SidebarRight, cx)).child(
+                            div()
+                                .w(px(right_width))
+                                .flex_none()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .bg(t.panel)
+                                .children(self.info(right_width)),
+                        )
+                    }),
             )
-            .child(self.deck(cx))
-            .child(self.status_bar())
+            .when(l.deck, |d| d.child(self.deck(cx)))
+            .when(l.status, |d| d.child(self.status_bar()))
             .children(dialog)
             .children(menu)
     }

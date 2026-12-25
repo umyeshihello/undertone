@@ -5,7 +5,7 @@ use crate::dialogs::Dialog;
 use crate::library::{Row, Tree, VIEWS};
 use crate::playlist::{self, History, Item, Order, Playlist, fresh_id};
 use crate::query::Query;
-use crate::state::{self, Library, Settings};
+use crate::state::{self, COLUMNS, Column, Layout, Library, Settings};
 use crate::theme::Theme;
 use crate::titlefmt::{Env, Format};
 use crate::track::{self, GainMode, Track};
@@ -69,7 +69,10 @@ pub enum Cmd {
     TreeProperties,
     Search,
     Gain(GainMode),
-    Theme,
+    Palette(usize),
+    Roomy,
+    Layout(Layout),
+    Column(&'static str),
     Preferences,
     About,
     Quit,
@@ -97,6 +100,7 @@ pub enum Area {
 pub enum Drag {
     Slider(Area),
     Sidebar,
+    SidebarRight,
     Column { ix: usize, from: Pixels, width: f32, sign: f32 },
 }
 
@@ -154,6 +158,10 @@ pub struct Player {
     failures: usize,
     seed: u64,
 
+    /// Window size and column shrink factor, as of the last frame.
+    pub width: f32,
+    pub height: f32,
+    pub column_scale: f32,
     pub drag: Option<Drag>,
     pub seek_preview: Option<f64>,
     pub areas: Rc<RefCell<HashMap<Area, Bounds<Pixels>>>>,
@@ -176,7 +184,7 @@ pub struct Player {
 impl Player {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, loaded: state::Loaded) -> Self {
         let state::Loaded { settings, active, playlists, library } = loaded;
-        let theme = Theme::get(settings.light);
+        let theme = Theme::get(settings.palette);
         let search = cx.new(|cx| TextInput::new("", "Search library", theme, cx));
         let subscriptions = vec![
             cx.subscribe_in(&search, window, |this, _, e: &InputEvent, window, cx| match e {
@@ -235,6 +243,9 @@ impl Player {
             issued_as_next: false,
             failures: 0,
             seed: rand::random(),
+            width: 1180.0,
+            height: 760.0,
+            column_scale: 1.0,
             drag: None,
             seek_preview: None,
             areas: Default::default(),
@@ -275,7 +286,7 @@ impl Player {
     }
 
     pub fn theme(&self) -> Theme {
-        Theme::get(self.settings.light)
+        Theme::get(self.settings.palette)
     }
 
     pub fn list(&self) -> &Playlist {
@@ -288,6 +299,17 @@ impl Player {
 
     pub fn say(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now()));
+    }
+
+    /// Columns as shown. One always stretches, even if the user hid the one that normally does.
+    pub fn shown_columns(&self) -> Vec<Column> {
+        let mut columns = self.settings.columns.clone();
+        if columns.iter().all(|c| c.width > 0.0)
+            && let Some(i) = columns.iter().position(|c| !c.right).or(columns.len().checked_sub(1))
+        {
+            columns[i].width = 0.0;
+        }
+        columns
     }
 
     // ---- periodic work -------------------------------------------------------------------
@@ -1087,10 +1109,34 @@ impl Player {
                 self.settings.gain_mode = mode;
                 self.touch();
             }
-            Cmd::Theme => {
-                self.settings.light ^= true;
+            Cmd::Palette(p) => {
+                self.settings.palette = p;
                 let theme = self.theme();
                 self.search.update(cx, |s, _| s.theme = theme);
+                self.touch();
+            }
+            Cmd::Roomy => {
+                self.settings.roomy ^= true;
+                self.touch();
+            }
+            Cmd::Layout(l) => {
+                self.settings.layout = l;
+                self.touch();
+            }
+            Cmd::Column(name) => {
+                let columns = &mut self.settings.columns;
+                if let Some(i) = columns.iter().position(|c| c.title == name) {
+                    // Without any column there would be no header left to bring one back.
+                    if columns.len() > 1 {
+                        columns.remove(i);
+                    }
+                } else if let Some(c) = Column::preset(name) {
+                    // Goes where the preset order has it, relative to the columns already there.
+                    let rank = |name: &str| COLUMNS.iter().position(|p| p.0 == name);
+                    let at = columns.iter().position(|x| rank(&x.title) > rank(name)).unwrap_or(columns.len());
+                    columns.insert(at, c);
+                }
+                self.sort = None;
                 self.touch();
             }
             Cmd::Preferences => self.show_preferences(window, cx),
@@ -1253,8 +1299,9 @@ impl Player {
         let Some(drag) = self.drag else { return };
         match drag {
             Drag::Sidebar => self.settings.sidebar = f32::from(p.x).clamp(170.0, 520.0),
+            Drag::SidebarRight => self.settings.sidebar_right = (self.width - f32::from(p.x)).clamp(170.0, 520.0),
             Drag::Column { ix, from, width, sign } => {
-                let w = width + f32::from(p.x - from) * sign;
+                let w = width + f32::from(p.x - from) * sign / self.column_scale;
                 if let Some(c) = self.settings.columns.get_mut(ix) {
                     c.width = w.clamp(36.0, 700.0);
                 }

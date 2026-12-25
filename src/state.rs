@@ -18,10 +18,63 @@ pub struct Column {
     pub right: bool,
 }
 
+/// Which panels are shown and where. Presets are starting points; every part can be toggled.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    /// A tall deck with title and spectrum at the bottom, instead of the one-row toolbar.
+    pub deck: bool,
+    pub tree: bool,
+    pub art: bool,
+    pub details: bool,
+    /// Cover and details go in a column of their own on the right.
+    pub right: bool,
+    pub tabs: bool,
+    pub status: bool,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        LAYOUTS[0].1
+    }
+}
+
+const TOOLBAR: Layout =
+    Layout { deck: false, tree: true, art: true, details: false, right: false, tabs: true, status: true };
+
+pub const LAYOUTS: [(&str, Layout); 5] = [
+    ("Library and cover", TOOLBAR),
+    ("Library and details", Layout { details: true, art: false, ..TOOLBAR }),
+    ("Three columns", Layout { details: true, right: true, ..TOOLBAR }),
+    ("Playlist only", Layout { tree: false, art: false, ..TOOLBAR }),
+    ("Deck", Layout { deck: true, ..TOOLBAR }),
+];
+
+/// Columns offered in the header's menu: title, pattern, width, right-aligned.
+pub const COLUMNS: [(&str, &str, f32, bool); 11] = [
+    ("No.", "[%discnumber%-][%tracknumber%]", 52.0, true),
+    ("Title", "%title%", 0.0, false),
+    ("Artist", "[%artist%]", 190.0, false),
+    ("Album", "[%album%]", 180.0, false),
+    ("Year", "[%year%]", 52.0, true),
+    ("Genre", "[%genre%]", 110.0, false),
+    ("Format", "%codec%[ %bitrate%k]", 104.0, false),
+    ("Sample rate", "[%samplerate% Hz]", 90.0, true),
+    ("File name", "%filename_ext%", 200.0, false),
+    ("Folder", "%directoryname%", 160.0, false),
+    ("Length", "[%length%]", 64.0, true),
+];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub light: bool,
+    /// Only read, from settings written before there were several palettes.
+    #[serde(skip_serializing)]
+    light: bool,
+    pub palette: usize,
+    pub roomy: bool,
+    pub layout: Layout,
+    pub sidebar_right: f32,
     pub volume_db: f32,
     pub order: Order,
     pub cursor_follows_playback: bool,
@@ -39,16 +92,25 @@ pub struct Settings {
     pub window: Option<[f32; 4]>,
 }
 
+impl Column {
+    pub fn preset(name: &str) -> Option<Column> {
+        COLUMNS.iter().find(|c| c.0 == name).map(|(title, pattern, width, right)| Column {
+            title: (*title).into(),
+            pattern: (*pattern).into(),
+            width: *width,
+            right: *right,
+        })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        let col = |title: &str, pattern: &str, width, right| Column {
-            title: title.into(),
-            pattern: pattern.into(),
-            width,
-            right,
-        };
         Settings {
             light: false,
+            palette: 0,
+            roomy: false,
+            layout: Layout::default(),
+            sidebar_right: 240.0,
             volume_db: 0.0,
             order: Order::Default,
             cursor_follows_playback: false,
@@ -62,13 +124,7 @@ impl Default for Settings {
             view: 0,
             group: "$if2(%album artist%,Unknown artist)[ · %album%][ · %year%]".into(),
             now_playing: "%title%[ — %artist%][ · %album%]".into(),
-            columns: vec![
-                col("No.", "[%discnumber%-][%tracknumber%]", 52.0, true),
-                col("Title", "%title%", 0.0, false),
-                col("Artist", "[%artist%]", 190.0, false),
-                col("Format", "%codec%[ %bitrate%k]", 104.0, false),
-                col("Length", "[%length%]", 64.0, true),
-            ],
+            columns: ["No.", "Title", "Artist", "Format", "Length"].iter().filter_map(|n| Column::preset(n)).collect(),
             window: None,
         }
     }
@@ -142,7 +198,10 @@ fn write(path: &Path, bytes: Vec<u8>) -> Result<()> {
 }
 
 pub fn load(dir: &Path) -> Loaded {
-    let saved: SavedState = read(&dir.join("state.json"));
+    let mut saved: SavedState = read(&dir.join("state.json"));
+    if std::mem::take(&mut saved.settings.light) {
+        saved.settings.palette = 1;
+    }
     let library: Library = read(&dir.join("library.json"));
     let known: HashMap<&PathBuf, &Arc<Track>> =
         library.tracks.iter().chain(&saved.loose).map(|t| (&t.path, t)).collect();
@@ -210,7 +269,7 @@ mod tests {
         let library = Library { folders: vec!["/m".into()], tracks: vec![t("/m/a.mp3")] };
         let mut list = Playlist::new("Mix");
         list.insert(0, [t("/m/a.mp3"), t("/other/b.mp3")]);
-        let settings = Settings { volume_db: -7.5, light: true, ..Default::default() };
+        let settings = Settings { volume_db: -7.5, palette: 2, ..Default::default() };
         save_library(&dir, &library).unwrap();
         save_state(&dir, &settings, 0, &[list], &library.tracks).unwrap();
 
@@ -219,6 +278,11 @@ mod tests {
         assert_eq!(l.playlists[0].name, "Mix");
         assert_eq!(l.playlists[0].items[1].track.codec, "X");
         assert!(Arc::ptr_eq(&l.playlists[0].items[0].track, &l.library.tracks[0]));
+
+        // Settings from before palettes and layouts existed still load.
+        std::fs::write(dir.join("state.json"), r#"{"settings":{"light":true,"volume_db":-3.0}}"#).unwrap();
+        let old = load(&dir).settings;
+        assert_eq!((old.palette, old.volume_db, old.layout), (1, -3.0, Layout::default()));
 
         std::fs::write(dir.join("state.json"), "{oops").unwrap();
         assert_eq!(load(&dir).playlists.len(), 1);
